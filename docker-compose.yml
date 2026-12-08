@@ -1,13 +1,11 @@
-version: '3'
-
 services:
   alist-sync-web:
-    image: xjxjin/alist-sync:latest
-    container_name: alist-sync
+    image: clearlove13z/alist-sync:1.2.0
     restart: unless-stopped
     ports:
-      - "52441:52441"
+      - "127.0.0.1:52441:52441"
     volumes:
-      - /DATA/AppData/alist-sync/data:/app/data
+      - ${ALIST_SYNC_DATA_DIR:-./data}:/app/data
     environment:
-      - TZ=Asia/Shanghai 
+      TZ: Asia/Shanghai
+      ALIST_SYNC_ADMIN_PASSWORD: ${ALIST_SYNC_ADMIN_PASSWORD:-}

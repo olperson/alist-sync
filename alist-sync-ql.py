@@ -1,728 +1,609 @@
+import argparse
 import http.client
 import json
-import re
-from datetime import datetime, timedelta
-import os
 import logging
-from typing import List, Dict, Optional, Union
+import os
+import posixpath
+import re
+import sqlite3
+import sys
+import time
+from datetime import datetime, timezone
+from enum import Enum
 from logging.handlers import TimedRotatingFileHandler
-from typing import List, Tuple, Pattern
+from pathlib import Path
+from urllib.parse import urlencode, urlsplit
+
+
+DATA_DIR = Path(__file__).resolve().parent / "data"
+PAGE_SIZE = 200
+logger = logging.getLogger(__name__)
 
 
 def setup_logger():
-    """配置日志记录器"""
-    # 获取当前文件所在目录
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    # 创建日志目录
-    log_dir = os.path.join(current_dir, 'data/log')
-    os.makedirs(log_dir, exist_ok=True)
-
-    # 设置日志文件路径
-    log_file = os.path.join(log_dir, 'alist_sync.log')
-
-    # 创建 TimedRotatingFileHandler
-    file_handler = TimedRotatingFileHandler(
-        filename=log_file,
-        when='midnight',
-        interval=1,
-        backupCount=7,
-        encoding='utf-8'
-    )
-
-    # 创建控制台处理器
-    console_handler = logging.StreamHandler()
-
-    # 设置日志格式
-    formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
-    file_handler.setFormatter(formatter)
-    console_handler.setFormatter(formatter)
-
-    # 配置根日志记录器
-    logger = logging.getLogger()
-    logger.setLevel(logging.INFO)
-
-    # 避免重复添加处理器
-    if not logger.handlers:
-        logger.addHandler(file_handler)
-        logger.addHandler(console_handler)
-
-    return logger
+    root = logging.getLogger()
+    if not root.handlers:
+        log_dir = DATA_DIR / "log"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        handler = TimedRotatingFileHandler(log_dir / "alist_sync.log", when="midnight",
+                                           backupCount=7, encoding="utf-8")
+        logging.basicConfig(level=logging.INFO, handlers=[handler, logging.StreamHandler()],
+                            format="%(asctime)s - %(levelname)s - %(message)s")
+    return root
 
 
-# 初始化日志记录器
-logger = setup_logger()
+class SyncResult(Enum):
+    COMPLETE = "complete"
+    PENDING = "pending"
+    FAILED = "failed"
 
 
-def parse_time_and_adjust_utc(date_str: str) -> datetime:
-    """
-    解析时间字符串，如果是UTC格式（包含'Z'）则加8小时
-    """
-    iso_8601_pattern = r'(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?([+-]\d{2}:\d{2}|Z)?'
-    match_iso = re.match(iso_8601_pattern, date_str)
-    if match_iso:
-        year, month, day, hour, minute, second, microsecond, timezone = match_iso.groups()
-        if microsecond:
-            microsecond = int(float(microsecond) * 1000000)
-        else:
-            microsecond = 0
-        dt = datetime(int(year), int(month), int(day), int(hour), int(minute), int(second), microsecond)
-        if timezone == "Z":
-            dt = dt + timedelta(hours=8)  # UTC时间加8小时
-        elif timezone:
-            # 处理其他时区偏移量
-            sign = 1 if timezone[0] == "+" else -1
-            hours = int(timezone[1:3])
-            minutes = int(timezone[4:6])
-            offset = timedelta(hours=sign * hours, minutes=sign * minutes)
-            dt = dt - offset
-        return dt
-    return None
+def combined(first, second):
+    if SyncResult.FAILED in (first, second):
+        return SyncResult.FAILED
+    if SyncResult.PENDING in (first, second):
+        return SyncResult.PENDING
+    return SyncResult.COMPLETE
+
+
+class SyncError(Exception):
+    """同步无法安全继续。"""
+
+
+class APIError(SyncError):
+    def __init__(self, path, status, message=""):
+        self.status = status
+        # 服务端错误信息可能包含带签名的 URL，只把错误类型写入日志。
+        self.not_found = status == 404 or message.lower().strip().split(": ")[-1] == "object not found"
+        reason = " (object not found)" if self.not_found else ""
+        if "timeout" in message.lower():
+            reason = " (upstream timeout)"
+        super().__init__(f"{path} 返回 {status}{reason}")
+
+
+def time_key(value):
+    """保留 Go RFC3339Nano 的纳秒精度；Python 3.10 解析秒小数须对齐到六位。"""
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})", value)
+    if not match:
+        return None
+    stamp, fraction, zone = match.groups()
+    nanos = (fraction or "").ljust(9, "0")
+    try:
+        dt = datetime.fromisoformat(stamp + "." + nanos[:6] + zone.replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc), int(nanos[6:])
+    except ValueError:
+        return None
+
+
+def parse_time_and_adjust_utc(value):
+    key = time_key(value)
+    return key[0] if key else None
+
+
+def absolute_path(value):
+    if not value.startswith("/") or ".." in value.split("/") or "\x00" in value:
+        raise SyncError("同步路径必须是绝对路径，且不能包含上级目录")
+    return "/" + posixpath.normpath(value).lstrip("/")
+
+
+class CopyJournal:
+    """复制前先占用源/目标这对路径。即使连接断开或重启，也能防止重复提交。"""
+
+    def __init__(self, path, server):
+        self.server = server
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(self.path, timeout=10)
+        self.db.row_factory = sqlite3.Row
+        with self.db:
+            self.db.execute("""CREATE TABLE IF NOT EXISTS copies(
+                server TEXT, source TEXT, destination TEXT, size INTEGER, modified TEXT,
+                task_id TEXT, immediate INTEGER DEFAULT 0,
+                PRIMARY KEY(server, source, destination))""")
+
+    def get(self, source, destination):
+        return self.db.execute("SELECT size, modified, task_id, immediate FROM copies WHERE server=? AND source=? AND destination=?",
+                               (self.server, source, destination)).fetchone()
+
+    def claim(self, source, destination, item):
+        with self.db:
+            cur = self.db.execute("""INSERT OR IGNORE INTO copies(server, source, destination, size, modified)
+                                     VALUES (?, ?, ?, ?, ?)""",
+                                  (self.server, source, destination, item["size"], item.get("modified")))
+            return cur.rowcount == 1
+
+    def record_receipt(self, source, destination, task_id=None, immediate=False):
+        with self.db:
+            self.db.execute("UPDATE copies SET task_id=?, immediate=? WHERE server=? AND source=? AND destination=?",
+                            (task_id, immediate, self.server, source, destination))
+
+    def forget(self, source, destination):
+        with self.db:
+            cur = self.db.execute("DELETE FROM copies WHERE server=? AND source=? AND destination=?",
+                                  (self.server, source, destination))
+            return cur.rowcount
+
+
+def task_paths(name):
+    """OpenList 示例：copy [/local](/room/a.flv) to [/cloud](/room)。"""
+    m = re.fullmatch(r"copy \[([^\]]*)\]\((.*?)\) to \[([^\]]*)\]\((.*)\)", name)
+    if not m or name.count(") to [") != 1:
+        return None
+    src_mount, src, dst_mount, dst = m.groups()
+    return (absolute_path(src_mount.rstrip("/") + "/" + src.lstrip("/")),
+            absolute_path(dst_mount.rstrip("/") + "/" + dst.lstrip("/")))
 
 
 class AlistSync:
-    def __init__(self, base_url: str, username: str = None, password: str = None, token: str = None,
-                 sync_delete_action: str = "none", exclude_list: List[str] = None, move_file_action: bool = False,
-                 regex_patterns_list=None, regex_pattern=None,
-                 task_list: List[str] = None):
-        """初始化AlistSync类"""
-        if regex_patterns_list is None:
-            regex_patterns_list = []
-        self.base_url = base_url
-        self.username = username
-        self.password = password
-        self.token = token  # 添加token属性
-        self.sync_delete_action = sync_delete_action.lower()
-        self.sync_delete = self.sync_delete_action in ["move", "delete"]
-        self.connection = self._create_connection()
-        self.task_list = task_list
-        self.exclude_list = exclude_list
+    def __init__(self, base_url, username=None, password=None, token=None, sync_delete_action="none",
+                 exclude_list=None, move_file_action=False, regex_patterns_list=None, regex_pattern=None,
+                 task_list=None, state_db=None):
+        parsed = urlsplit(base_url if "://" in base_url else "http://" + base_url)
+        if parsed.scheme not in ("https", "http") or not parsed.hostname or parsed.username or parsed.password:
+            raise SyncError("BASE_URL 不是有效的 HTTP(S) 服务地址")
+        self.base_url = parsed.geturl().rstrip("/")
+        self.url = parsed
+        self.username, self.password, self.token = username, password, token
         self.move_file_action = move_file_action
-        self.regex_patterns_list = regex_patterns_list
+        self.sync_delete_action = "none" if move_file_action else sync_delete_action.lower()
+        if self.sync_delete_action not in ("none", "move", "delete"):
+            raise SyncError("SYNC_DELETE_ACTION 必须为 none、move 或 delete")
+        self.exclude_list = {absolute_path(p.strip()) for p in (exclude_list or []) if p.strip()}
+        self.regex_patterns_list = regex_patterns_list or []
         self.regex_pattern = regex_pattern
+        self.task_list = task_list or []
+        self.state_db = state_db or DATA_DIR / "copy-state.sqlite3"
+        self.journal = None
+        self.connection = None
+        self.result = SyncResult.COMPLETE
+        self.retried_ids = set()
 
-    def _create_connection(self) -> Union[http.client.HTTPConnection, http.client.HTTPSConnection]:
-        """创建HTTP(S)连接"""
-        try:
-            match = re.match(r"(?:http[s]?://)?([^:/]+)(?::(\d+))?", self.base_url)
-            if not match:
-                raise ValueError("Invalid base URL format")
-
-            host = match.group(1)
-            port_part = match.group(2)
-            port = int(port_part) if port_part else (443 if self.base_url.startswith("https://") else 80)
-
-            logger.info(f"创建连接 - 主机: {host}, 端口: {port}")
-            return (http.client.HTTPSConnection(host, port)
-                    if self.base_url.startswith("https://")
-                    else http.client.HTTPConnection(host, port))
-        except Exception as e:
-            logger.error(f"创建连接失败: {str(e)}")
-            raise
-
-    def _make_request(self, method: str, path: str, headers: Dict = None,
-                      payload: str = None) -> Optional[Dict]:
-        """发送HTTP请求并返回JSON响应"""
-        try:
-            logger.debug(f"发送请求 - 方法: {method}, 路径: {path}")
-            self.connection.request(method, path, body=payload, headers=headers)
-            response = self.connection.getresponse()
-            result = json.loads(response.read().decode("utf-8"))
-            logger.debug(f"请求响应: {result}")
-            return result
-        except Exception as e:
-            logger.error(f"请求失败 - 方法: {method}, 路径: {path}, 错误: {str(e)}")
-            return None
-
-    def login(self) -> bool:
-        """登录并获取token"""
-        # 如果已有token，直接返回True
-        if self.token and self.get_setting():
-            return True
-
-        # 否则使用用户名密码登录
-        if not self.username or not self.password:
-            logger.error("token或用户名密码不正确")
-            return False
-
-        payload = json.dumps({"username": self.username, "password": self.password})
-        headers = {
-            "User-Agent": "Apifox/1.0.0 (https://apifox.com)",
-            "Content-Type": "application/json"
-        }
-        response = self._make_request("POST", "/api/auth/login", headers, payload)
-        if response and response.get("data", {}).get("token"):
-            self.token = response["data"]["token"]
-            logger.info("令牌验证成功")
-            return True
-        logger.error("获取token失败")
-        return False
-
-    def get_setting(self) -> bool:
-        """验证令牌正确性"""
-        headers = {
-            "User-Agent": "Apifox/1.0.0 (https://apifox.com)",
-            "Content-Type": "application/json",
-            "Authorization": self.token
-        }
-        response = self._make_request("GET", "/api/admin/setting/list", headers)
-        if response and response.get("data", {}):
-            token_value = None
-            for item in response["data"]:
-                if item["key"] == "token":
-                    token_value = item["value"]
-                    logger.info("令牌验证成功")
-                    break
-            if self.token == token_value:
-                logger.info("令牌验证成功")
-                return True
-        logger.info("令牌验证失败")
-        return False
-
-    def _directory_operation(self, operation: str, **kwargs) -> Optional[Dict]:
-        """执行目录操作"""
-        if not self.token:
-            if not self.login():
-                return None
-
-        headers = {
-            "Authorization": self.token,
-            "User-Agent": "Apifox/1.0.0 (https://apifox.com)",
-            "Content-Type": "application/json"
-        }
-        payload = json.dumps(kwargs)
-        path = f"/api/fs/{operation}"
-        return self._make_request("POST", path, headers, payload)
-
-    def _task_operation(self, method: str, operation: str, **kwargs) -> Optional[Dict]:
-        """执行任务操作"""
-        if not self.token:
-            if not self.login():
-                return None
-
-        headers = {
-            "Authorization": self.token,
-            "User-Agent": "Apifox/1.0.0 (https://apifox.com)",
-            "Content-Type": "application/json"
-        }
-        payload = json.dumps(kwargs)
-        path = f"/api/admin/task/{operation}"
-        return self._make_request(method, path, headers, payload)
-
-    def get_copy_task_undone(self):
-        """获取未完成的复制任务"""
-        response = self._task_operation("GET", "copy/undone")
-        name_list = []
-        if response and response.get("data", []):
-            for item in response["data"]:
-                name = item["name"]
-                try:
-                    result = name.replace("](", "")
-                    name_list.append(result)
-                except IndexError:
-                    print(f"字符串 '{name}' 未找到匹配的切分字符串。")
-        self.task_list = name_list
-        return True
-        # return name_list
-
-    def get_copy_task_retry_failed(self) -> List[Dict]:
-        """获取已完成的复制任务"""
-        response = self._task_operation("POST", "copy/retry_failed")
-        return response.get("data", []) if response else []
-
-    def get_copy_task_done(self) -> List[Dict]:
-        """获取已完成的复制任务"""
-        response = self._task_operation("GET", "copy/done")
-        return response.get("data", []) if response else []
-
-    def get_directory_contents(self, directory_path: str) -> List[Dict]:
-        """获取目录内容"""
-        response = self._directory_operation("list", path=directory_path)
-        return response.get("data", {}).get("content", []) if response else []
-
-    def create_directory(self, directory_path: str) -> bool:
-        """创建目录"""
-        response = self._directory_operation("mkdir", path=directory_path)
-        if response:
-            logger.info(f"文件夹【{directory_path}】创建成功")
-            return True
-        logger.error("文件夹创建失败")
-        return False
-
-    def remove_empty_directory(self, directory_path: str) -> bool:
-        """删除空文件夹"""
-        response = self._directory_operation("remove_empty_directory", src_dir=directory_path)
-        if response:
-            logger.info(f"删除空文件夹【{directory_path}】成功")
-            return True
-        logger.error("删除空文件夹失败")
-        return False
-
-    # 递归删除空文件夹
-    def _remove_empty_folders(self, base_dir: str, src_dir: str):
-        if base_dir in src_dir and self.is_path_exists(src_dir):
-            src_contents = self.get_directory_contents(src_dir)
-            if src_contents:
-                for item in src_contents:
-                    if item.get('is_dir', False):
-                        name = item.get('name', '未知项目')
-                        src_path = f"{src_dir}/{name}"
-                        self._remove_empty_folders(base_dir, src_path)
-            else:
-                # 文件移动的情况下删除空文件夹
-                if base_dir != src_dir:
-                    # 找到最后一个 / 的索引
-                    last_slash_index = src_dir.rfind('/')
-                    # 分割字符串
-                    remove_dir = src_dir[:last_slash_index]
-                    remove_names = src_dir[last_slash_index + 1:]
-                    self._directory_operation("remove", dir=remove_dir, names=[remove_names])
-                    logger.info(f"删除空文件夹【{src_dir}】成功")
-                    self._remove_empty_folders(base_dir, remove_dir)
-
-    def _copy_item(self, src_dir: str, dst_dir: str, item_name: str) -> bool:
-        """复制文件或目录"""
-        response = self._directory_operation("copy",
-                                             src_dir=src_dir,
-                                             dst_dir=dst_dir,
-                                             names=[item_name])
-        if response:
-            logger.info(f"文件【{item_name}】复制成功")
-            return True
-        logger.error("文件复制失败")
-        return False
-
-    def _move_item(self, src_dir: str, dst_dir: str, item_name: str) -> bool:
-        """移动文件或目录"""
-        response = self._directory_operation("move",
-                                             src_dir=src_dir,
-                                             dst_dir=dst_dir,
-                                             names=[item_name])
-        if response:
-            logger.info(f"文件从【{src_dir}/{item_name}】移动到【{dst_dir}/{item_name}】移动成功")
-            return True
-        logger.error("文件移动失败")
-        return False
-
-    def is_path_exists(self, path: str) -> bool:
-        """检查路径是否存在"""
-        response = self._directory_operation("get", path=path)
-        return bool(response and response.get("message") == "success")
-
-    def get_storage_list(self) -> List[str]:
-        """获取存储列表"""
-        if not self.token:
-            if not self.login():
-                return []
-
-        headers = {
-            "Authorization": self.token,
-            "User-Agent": "Apifox/1.0.0 (https://apifox.com)",
-            "Content-Type": "application/json"
-        }
-        response = self._make_request("GET", "/api/admin/storage/list", headers)
-        if response:
-            storage_list = response["data"]["content"]
-            return [item["mount_path"] for item in storage_list]
-        logger.error("获取存储列表失败")
-        return []
-
-    def check_regex(self, path: str) -> bool:
-        if self.regex_patterns_list:
-            for regex in self.regex_patterns_list:
-                if regex.match(path):
-                    return True
-        if self.regex_pattern and self.regex_pattern.match(path):
-            return True
-        return False
-
-    def sync_directories(self, src_dir: str, dst_dir: str) -> bool:
-        """同步两个目录"""
-        try:
-
-            # 重试已失败任务
-            self.get_copy_task_retry_failed()
-            # 获取正在运行任务
-            self.get_copy_task_undone()
-
-            logger.info(f"开始同步目录 - 源目录: {src_dir}, 目标目录: {dst_dir}")
-            if not self.is_path_exists(src_dir):
-                logger.error(f"源目录【{src_dir}】不存在，停止同步")
-                return False
-            result = self._recursive_copy(src_dir, dst_dir)
-            # 递归删除空文件夹
-            if self.move_file_action:
-                self._remove_empty_folders(src_dir, src_dir)
-
-            logger.info(f"目录同步完成 - 源目录: {src_dir}, 目标目录: {dst_dir}, 结果: {'成功' if result else '失败'}")
-            return result
-        except Exception as e:
-            logger.error(f"同步目录失败: {str(e)}")
-            return False
-
-    def _recursive_copy(self, src_dir: str, dst_dir: str) -> bool:
-        """递归复制目录内容"""
-        try:
-            if src_dir in self.exclude_list:
-                logger.info(f"排除目录: {src_dir}, 跳过同步")
-                return True
-            else:
-                logger.info(f"开始递归复制 - 源目录: {src_dir}, 目标目录: {dst_dir}")
-                src_contents = self.get_directory_contents(src_dir)
-                if not src_contents:
-                    logger.info(f"源目录为空或获取内容失败: {src_dir}")
-                    # return True
-
-                if self.sync_delete:
-                    self._handle_sync_delete(src_dir, dst_dir, src_contents)
-                if src_contents:
-                    for item in src_contents:
-                        if not self._copy_item_with_check(src_dir, dst_dir, item):
-                            logger.error(f"复制项目失败: {item.get('name', '未知项目')}")
-                            return False
-                    logger.info(f"递归复制完成 - 源目录: {src_dir}, 目标目录: {dst_dir}")
-                return True
-        except Exception as e:
-            logger.error(f"递归复制失败: {str(e)}")
-        return False
-
-    def _handle_sync_delete(self, src_dir: str, dst_dir: str, src_contents: List[Dict]):
-        """处理同步删除逻辑"""
-        try:
-            dst_contents = self.get_directory_contents(dst_dir)
-            src_names = {}
-            if src_contents:
-                src_names = {item["name"] for item in src_contents}
-
-            dst_names = {}
-            if dst_contents:
-                dst_names = {item["name"] for item in dst_contents}
-
-            if src_names:
-                to_delete = set(dst_names) - set(src_names)
-            else:
-                to_delete = dst_names
-
-            if not to_delete:
-                logger.info("没有需要删除的项目")
-                return
-
-            for name in to_delete:
-                if self.sync_delete_action == "move":
-                    logger.info(f"处理同步移动 - 目录: {dst_dir}")
-                    logger.info(f"处理移动项目: {name}")
-                    trash_dir = self._get_trash_dir(dst_dir)
-                    if trash_dir:
-                        if not self.is_path_exists(trash_dir):
-                            logger.info(f"创建回收站目录: {trash_dir}")
-                            self.create_directory(trash_dir)
-                        logger.info(f"移动到回收站: {name}")
-                        self._move_item(dst_dir, trash_dir, name)
-                else:  # delete
-                    logger.info(f"处理同步删除 - 目录: {dst_dir}")
-                    logger.info(f"处理删除项目: {name}")
-                    logger.info(f"直接删除项目: {name}")
-                    self._directory_operation("remove", dir=dst_dir, names=[name])
-        except Exception as e:
-            logger.error(f"处理同步删除失败: {str(e)}")
-
-    def _get_trash_dir(self, dst_dir: str) -> Optional[str]:
-        """获取回收站目录路径"""
-        storage_list = self.get_storage_list()
-        for mount_path in storage_list:
-            if dst_dir.startswith(mount_path):
-                return f"{mount_path}/trash{dst_dir[len(mount_path):]}"
-        return None
+    def _create_connection(self):
+        cls = http.client.HTTPSConnection if self.url.scheme == "https" else http.client.HTTPConnection
+        return cls(self.url.hostname, self.url.port, timeout=20)
 
     def close(self):
-        """关闭连接"""
-        try:
-            if hasattr(self, 'connection') and self.connection:
-                self.connection.close()
-                logger.debug("连接已关闭")
-        except Exception as e:
-            logger.error(f"关闭连接时发生错误: {str(e)}")
+        self._disconnect()
+        if self.journal:
+            self.journal.db.close()
+            self.journal = None
 
-    def get_file_info(self, path: str) -> Optional[Dict]:
-        """获取文件信息，包括大小和修改时间"""
-        response = self._directory_operation("get", path=path)
-        if response and response.get("message") == "success":
-            return response.get("data", {})
-        return None
+    def _make_request(self, method, path, headers=None, payload=None):
+        readable = method == "GET" or path in ("/api/fs/list", "/api/fs/get")
+        attempts = 2 if readable else 1
+        for attempt in range(attempts):
+            try:
+                if self.connection is None:
+                    self.connection = self._create_connection()
+                self.connection.request(method, self.url.path.rstrip("/") + path, body=payload, headers=headers or {})
+                response = self.connection.getresponse()
+                body = response.read()
+                if not 200 <= response.status < 300:
+                    raise APIError(path, response.status)
+                result = json.loads(body)
+                if not isinstance(result, dict) or type(result.get("code")) is not int:
+                    raise SyncError(f"{path} 的响应缺少有效业务状态")
+                if result["code"] != 200:
+                    raise APIError(path, result["code"], str(result.get("message", "")))
+                return result
+            except APIError as exc:
+                self._disconnect()
+                if exc.status not in (408, 429, 500, 502, 503, 504) or exc.not_found or attempt + 1 == attempts:
+                    raise
+            except (OSError, http.client.HTTPException, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._disconnect()
+                if attempt + 1 == attempts:
+                    raise SyncError(f"{path} 请求结果未知（{type(exc).__name__}）") from exc
+            time.sleep(0.25)
 
-    def _copy_item_with_check(self, src_dir: str, dst_dir: str, item: Dict) -> bool:
-        """复制项目并进行检查"""
-        try:
-            item_name = item.get('name')
-            if not item_name:
-                logger.error("项目名称为空")
-                return False
+    def _disconnect(self):
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
 
-            logger.info(f"处理项目: {item_name}")
-            if src_dir in self.exclude_list:
-                logger.info(f"排除目录: {src_dir}, 跳过同步")
+    def _headers(self):
+        return {"Content-Type": "application/json", "User-Agent": "alist-sync", "Authorization": self.token or ""}
+
+    def login(self):
+        if self.token:
+            if self.get_setting():
                 return True
-
-            # 处理文件
-            src_path = f"{src_dir}/{item_name}".replace('//', '/')
-            dst_path = f"{dst_dir}/{item_name}".replace('//', '/')
-
-            # 如果是目录，递归处理
-            if item.get('is_dir', False):
-
-                # 确保目标子目录存在
-                if not self.is_path_exists(dst_path):
-                    logger.info(f"创建目标子目录: {dst_path}")
-                    if not self.create_directory(dst_path):
-                        return False
-                else:
-                    logger.info(f"文件夹【{dst_path}】已存在，跳过创建")
-
-                # 递归复制子目录
-                return self._recursive_copy(src_path, dst_path)
-            else:
-
-                # 判断正则表达式,如果符合正则表达式跳过复制
-                if(self.regex_patterns_list or self.regex_pattern):
-                    if not self.check_regex(item_name):
-                        logger.info(f"不符合正则表达式: {src_path}, 跳过同步")
-                        return True
-
-                    # 检查是否在未完成的任务列表中，如果存在，则跳过
-                    for task_item in self.task_list:
-                        if src_dir in task_item and dst_dir in task_item and src_path in task_item:
-                            logger.info(f"文件【{item_name}】在未完成的任务列表中，跳过复制")
-                            return True
-                # 检查目标文件是否存在
-                if not self.is_path_exists(dst_path):
-                    logger.info(f"复制文件: {item_name}")
-                    return self._copy_item(src_dir, dst_dir, item_name)
-                else:
-                    # 获取源文件和目标文件信息
-                    src_size = item.get("size")
-                    dst_info = self.get_file_info(dst_path)
-
-                    if not dst_info:
-                        logger.error(f"获取目标文件信息失败: {dst_path}")
-                        return False
-
-                    dst_size = dst_info.get("size")
-
-                    # 比较文件大小
-                    if src_size == dst_size:
-                        logger.info(f"文件【{item_name}】已存在且大小相同，跳过复制")
-                        if self.move_file_action:
-                            if not self._directory_operation("remove", dir=src_dir, names=[item_name]):
-                                logger.error(f"删除源文件失败: {src_path}")
-                                return False
-                            else:
-                                logger.info(f"删除源文件成功: {src_path}")
-                                return True
-                        else:
-                            return True
-                    else:
-                        # 比较修改时间
-                        src_modified = parse_time_and_adjust_utc(item.get("modified"))
-                        dst_modified = parse_time_and_adjust_utc(dst_info.get("modified"))
-
-                        if src_modified and dst_modified and dst_modified > src_modified:
-                            logger.info(f"文件【{item_name}】目标文件修改时间晚于源文件，跳过复制")
-                            if self.move_file_action:
-                                if not self._directory_operation("remove", dir=src_dir, names=[item_name]):
-                                    logger.error(f"删除源文件失败: {src_dir}")
-                                    return False
-                                else:
-                                    logger.error(f"删除源文件: {src_dir}")
-                                    return True
-                            else:
-                                return True
-                        else:
-                            logger.info(f"文件【{item_name}】存在变更，删除并重新复制")
-                            # 删除旧文件
-                            if not self._directory_operation("remove", dir=dst_dir, names=[item_name]):
-                                logger.error(f"删除目标文件失败: {dst_path}")
-                                return False
-                            # 复制新文件
-                            return self._copy_item(src_dir, dst_dir, item_name)
-        except Exception as e:
-            logger.error(f"复制项目时发生错误: {str(e)}")
+        if not self.username or not self.password:
             return False
+        response = self._make_request("POST", "/api/auth/login", self._headers(),
+                                      json.dumps({"username": self.username, "password": self.password}))
+        data = response.get("data")
+        if not isinstance(data, dict) or not data.get("token"):
+            raise SyncError("登录响应缺少令牌")
+        self.token = data["token"]
+        return True
 
+    def get_setting(self):
+        try:
+            self._make_request("GET", "/api/admin/setting/list", self._headers())
+        except APIError as exc:
+            if exc.status in (401, 403):
+                return False
+            raise
+        return True
 
-def get_dir_pairs_from_env() -> List[str]:
-    """从环境变量获取目录对列表"""
-    dir_pairs_list = []
+    def _directory_operation(self, operation, **kwargs):
+        return self._make_request("POST", "/api/fs/" + operation, self._headers(), json.dumps(kwargs))
 
-    # 获取主DIR_PAIRS
-    if dir_pairs := os.environ.get("DIR_PAIRS"):
-        dir_pairs_list.extend(dir_pairs.split(";"))
+    def _task_operation(self, method, operation, **kwargs):
+        return self._make_request(method, "/api/admin/task/" + operation, self._headers(),
+                                  json.dumps(kwargs) if kwargs else None)
 
-    # 获取DIR_PAIRS1到DIR_PAIRS50
-    for i in range(1, 51):
-        if dir_pairs := os.environ.get(f"DIR_PAIRS{i}"):
-            dir_pairs_list.extend(dir_pairs.split(";"))
+    def _copy_tasks(self, group):
+        data = self._task_operation("GET", "copy/" + group).get("data")
+        if not isinstance(data, list):
+            raise SyncError("OpenList 复制队列格式无法识别")
+        return data
 
-    return dir_pairs_list
+    def get_copy_task_undone(self):
+        self.task_list = self._copy_tasks("undone")
+        return self.task_list
 
+    def get_copy_task_done(self):
+        return self._copy_tasks("done")
 
-def main(dir_pairs: str = None, sync_del_action: str = None, exclude_dirs: str = None, move_file: bool = False,
-         regex_patterns: str = None, ):
-    """主函数，用于命令行执行"""
-    code_souce()
-    xiaojin()
+    def _load_tasks(self):
+        self.active = set()
+        self.finished = {}
+        # 先读取进行中的队列，任务若恰好完成，下次扫描再确认。
+        for task in self.get_copy_task_undone():
+            if not isinstance(task, dict) or not isinstance(task.get("name"), str):
+                raise SyncError("无法识别进行中的复制任务，已暂停本轮")
+            paths = task_paths(task["name"])
+            if paths is None:
+                raise SyncError("进行中任务的源和目标不明确，已暂停本轮")
+            self.active.add(paths)
+        for task in self.get_copy_task_done():
+            if not isinstance(task, dict) or not isinstance(task.get("name"), str):
+                raise SyncError("无法识别复制任务历史，已暂停本轮")
+            paths = task_paths(task["name"])
+            if paths:
+                self.finished.setdefault(paths, []).append(task)
 
-    logger.info("开始执行同步任务")
-    # 从环境变量获取配置 0
-    base_url = os.environ.get("BASE_URL")
-    username = os.environ.get("USERNAME")
-    password = os.environ.get("PASSWORD")
-    token = os.environ.get("TOKEN")  # 添加token环境变量
+    def get_directory_contents(self, directory_path, refresh=True):
+        page, total = 1, None
+        items = {}
+        while True:
+            result = self._directory_operation("list", path=directory_path, page=page, per_page=PAGE_SIZE,
+                                               refresh=refresh and page == 1)
+            data = result.get("data")
+            if not isinstance(data, dict) or type(data.get("total")) is not int or data["total"] < 0:
+                raise SyncError(f"目录列表不完整：{directory_path}")
+            if total is None:
+                total = data["total"]
+            if data["total"] != total:
+                raise SyncError(f"翻页时目录已变化：{directory_path}")
+            rows = data.get("content")
+            if rows is None and total == 0 and "content" in data:
+                rows = []
+            if not isinstance(rows, list):
+                raise SyncError(f"目录列表缺少文件：{directory_path}")
+            for item in rows:
+                name = item.get("name") if isinstance(item, dict) else None
+                if (not isinstance(name, str) or name in ("", ".", "..") or "/" in name or "\x00" in name
+                        or name in items or type(item.get("is_dir")) is not bool):
+                    raise SyncError(f"目录含有无效或重复项目：{directory_path}")
+                if not item["is_dir"] and (type(item.get("size")) is not int or item["size"] < 0):
+                    raise SyncError(f"文件大小无效：{directory_path}/{name}")
+                items[name] = item
+            if len(items) == total:
+                return list(items.values())
+            if not rows or len(items) > total:
+                raise SyncError(f"目录分页计数不符：{directory_path}")
+            page += 1
 
-    # 是否删除目标目录多余文件
-    if sync_del_action:
-        sync_delete_action = sync_del_action
-    else:
-        sync_delete_action = os.environ.get("SYNC_DELETE_ACTION", "none")
+    def _listing(self, directory):
+        return {entry["name"]: entry for entry in self.get_directory_contents(directory)}
 
-    # 是否删除源目录
-    if move_file:
-        move_file_action = move_file
-    else:
-        move_file_action = os.environ.get("MOVE_FILE", "false").lower() == "true"
+    def get_file_info(self, path):
+        if path == "/":
+            return {"name": "/", "is_dir": True}
+        parent, name = posixpath.split(absolute_path(path))
+        try:
+            return self._listing(parent).get(name)
+        except APIError as exc:
+            if not exc.not_found or parent == "/" or self.is_path_exists(parent):
+                raise
+            return None
 
-    # 删除源目录和删除多余目标目录无法同时生效
-    if move_file_action:
-        sync_delete_action = "none"
+    def is_path_exists(self, path):
+        return self.get_file_info(path) is not None
 
-    # 排除目录
-    if exclude_dirs:
-        exclude_list = exclude_dirs.split(",")
-    else:
-        exclude_dirs = os.environ.get("EXCLUDE_DIRS", "")
-        exclude_list = exclude_dirs.split(",")
+    def create_directory(self, directory):
+        self._directory_operation("mkdir", path=directory)
+        return True
 
-    # 正则表达式
-    if not regex_patterns:
-        regex_patterns = os.environ.get("REGEX_PATTERNS", None)
-        # regex_patterns_list = regex_patterns.split(" ")
-    # else:
-    #     regex_patterns = os.environ.get("REGEX_PATTERNS", None)
-    #     regex_patterns_list = regex_patterns.split(" ")
+    def get_storage_list(self):
+        response = self._make_request("GET", "/api/admin/storage/list?page=1&per_page=0", self._headers())
+        data = response.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("content"), list):
+            raise SyncError("存储列表格式无效")
+        return [r["mount_path"] for r in data["content"]]
 
-    # 初始化一个空列表，用于存储编译后的正则表达式对象
-    regex_and_replace_list: List[Pattern[str]] = []
-    # if regex_patterns_list:
-    #     for pattern_replacement in regex_patterns_list:
-    #         try:
-    #             compiled_pattern = re.compile(pattern_replacement)
-    #             regex_and_replace_list.append(compiled_pattern)
-    #         except re.error as e:
-    #             print(f"正则表达式 {pattern_replacement} 编译失败：{e}")
-    regex_pattern = None
-    try:
-        if regex_patterns:
-            regex_pattern = re.compile(regex_patterns)
-        # regex_and_replace_list.append(compiled_pattern)
-    except re.error as e:
-        print(f"正则表达式 {regex_patterns} 编译失败：{e}")
+    def _get_trash_dir(self, dst):
+        mounts = [p for p in self.get_storage_list() if dst == p or dst.startswith(p.rstrip("/") + "/")]
+        if not mounts:
+            raise SyncError("目标目录没有对应的回收站挂载点")
+        mount = max(mounts, key=len)
+        return posixpath.join(mount, "trash", dst[len(mount):].lstrip("/")).rstrip("/")
 
-    if not base_url:
-        logger.error("服务地址(BASE_URL)环境变量未设置")
-        return
+    def check_regex(self, name):
+        return any(r.match(name) for r in self.regex_patterns_list) or bool(self.regex_pattern and self.regex_pattern.match(name))
 
-    # 修改验证逻辑
-    if not token and not (username and password):
-        logger.error("需要设置令牌(TOKEN)或者同时设置用户名(USERNAME)和密码(PASSWORD)")
-        return
+    def sync_directories(self, src_dir, dst_dir):
+        try:
+            src, dst = absolute_path(src_dir), absolute_path(dst_dir)
+            if posixpath.commonpath([src, dst]) in (src, dst):
+                raise SyncError("源和目标目录不能重叠")
+            if self.journal is None:
+                self.journal = CopyJournal(self.state_db, self.base_url)
+            self._load_tasks()
+            self.result = self._recursive_copy(src, dst)
+        except (SyncError, sqlite3.Error, OSError) as exc:
+            logger.error("同步失败：%s", exc)
+            self.result = SyncResult.FAILED
+        return self.result != SyncResult.FAILED
 
-    logger.info(
-        f"配置信息 - URL: {base_url}, 用户名: {username}, 删除动作: {sync_delete_action}, 删除源目录: {move_file_action}")
+    def _recursive_copy(self, src, dst):
+        if src in self.exclude_list:
+            return SyncResult.COMPLETE
+        source = self._listing(src)
+        try:
+            destination = self._listing(dst)
+        except APIError as exc:
+            if not exc.not_found or self.is_path_exists(dst):
+                raise
+            self.create_directory(dst)
+            destination = self._listing(dst)
 
-    # 创建AlistSync实例时添加token参数
-    alist_sync = AlistSync(base_url, username, password, token, sync_delete_action, exclude_list, move_file_action,
-                           regex_and_replace_list, regex_pattern)
-    # 验证 token 是否正确
-    if not alist_sync.login():
-        logger.error("令牌或用户名密码不正确")
+        result = SyncResult.COMPLETE
+        to_remove = []
+        for name, item in source.items():
+            src_path = posixpath.join(src, name)
+            if src_path in self.exclude_list:
+                continue
+            existing = destination.get(name)
+            if existing and existing["is_dir"] != item["is_dir"]:
+                logger.error("同名文件和目录冲突，保留两端：%s", src_path)
+                outcome = SyncResult.FAILED
+            elif item["is_dir"]:
+                child = posixpath.join(dst, name)
+                if existing is None:
+                    self.create_directory(child)
+                outcome = self._recursive_copy(src_path, child)
+            elif (self.regex_pattern or self.regex_patterns_list) and not self.check_regex(name):
+                continue
+            else:
+                outcome = self._sync_file(src, dst, item, existing)
+                if self.move_file_action and outcome == SyncResult.COMPLETE:
+                    to_remove.append(item)
+            result = combined(result, outcome)
+
+        if to_remove:
+            result = combined(result, self._remove_verified_files(src, dst, to_remove))
+        if self.sync_delete_action != "none" and result == SyncResult.COMPLETE:
+            self._handle_sync_delete(src, dst, source, destination)
+        return result
+
+    def _handle_sync_delete(self, src, dst, source, destination):
+        extras = destination.keys() - source.keys()
+        if not extras:
+            return
+        current = self._listing(src)
+        trash = None
+        for name in sorted(extras - current.keys()):
+            if posixpath.join(src, name) in self.exclude_list:
+                continue
+            if self.sync_delete_action == "move":
+                if trash is None:
+                    trash = self._get_trash_dir(dst)
+                    if not self.is_path_exists(trash):
+                        self.create_directory(trash)
+                if posixpath.join(dst, name) == trash or trash.startswith(posixpath.join(dst, name) + "/"):
+                    continue
+                self._directory_operation("move", src_dir=dst, dst_dir=trash, names=[name])
+            else:
+                self._directory_operation("remove", dir=dst, names=[name])
+
+    def _matching_tasks(self, key, item, claim):
+        modified = time_key(item.get("modified"))
+        if modified is None:
+            return []
+        matching = []
+        for task in self.finished.get(key, []):
+            if not task.get("id") or (claim and claim["task_id"] and task["id"] != claim["task_id"]):
+                continue
+            start = time_key(task.get("start_time"))
+            if start and modified <= start:
+                matching.append(task)
+            elif "start_time" not in task and claim and claim["task_id"] == task["id"]:
+                # AList v3 的完成列表不提供时间或字节数，只接受本地保存的原任务 ID。
+                if claim["size"] == item["size"] and time_key(claim["modified"]) == modified:
+                    matching.append(task)
+        return matching
+
+    def _completed(self, tasks, size):
+        for task in tasks:
+            if task.get("state") != 2 or task.get("error") != "":
+                continue
+            if not any(k in task for k in ("start_time", "end_time", "total_bytes")):
+                return True  # v3 的源文件和任务 ID 已在 _matching_tasks 中核对。
+            end = time_key(task.get("end_time"))
+            start = time_key(task.get("start_time"))
+            if task.get("total_bytes") == size and start and end and start <= end:
+                return True
         return False
+
+    def _retry_failed(self, key, task, claim, item):
+        # OpenList/tache 的终态失败为 7，处理中和用户取消的任务不重试。
+        task_id = task["id"]
+        if not claim:
+            if not self.journal.claim(*key, item):
+                return SyncResult.PENDING
+        self.journal.record_receipt(*key, task_id=task_id)
+        if task_id not in self.retried_ids:
+            self.retried_ids.add(task_id)
+            self._task_operation("POST", "copy/retry?" + urlencode({"tid": task_id}))
+            logger.info("已请求重试原失败任务：%s -> %s", *key)
+        return SyncResult.PENDING
+
+    def _sync_file(self, src, dst, item, existing):
+        name = item["name"]
+        source = posixpath.join(src, name)
+        key = (source, dst)
+        if key in self.active:
+            logger.info("复制仍在队列中：%s", source)
+            return SyncResult.PENDING
+        claim = self.journal.get(*key)
+        if claim and (claim["size"] != item["size"] or claim["modified"] != item.get("modified")):
+            logger.error("源文件自复制请求后发生变化，保留两端，核对后可用 --forget-copy 释放记录：%s", source)
+            return SyncResult.FAILED
+        matching = self._matching_tasks(key, item, claim)
+        if existing is None:
+            if matching:
+                if (len(matching) == 1 and matching[0].get("state") == 7
+                        and matching[0].get("total_bytes", 0) in (0, item["size"])):
+                    return self._retry_failed(key, matching[0], claim, item)
+                logger.error("复制历史与目标缺失不一致，已保留源文件：%s", source)
+                return SyncResult.FAILED
+            if claim or not self.journal.claim(*key, item):
+                logger.error("复制结果未能核实，保留源文件，核对远端和队列后可用 --forget-copy 解除记录：%s -> %s", *key)
+                return SyncResult.FAILED
+            try:
+                response = self._directory_operation("copy", src_dir=src, dst_dir=dst, names=[name])
+            except APIError as exc:
+                # 单文件请求在入队前被明确拒绝，下轮修复权限或参数后可重试。
+                if exc.status in (400, 401, 403, 404, 405, 422):
+                    self.journal.forget(*key)
+                raise
+            data = response.get("data")
+            if isinstance(data, dict):
+                tasks = data.get("tasks")
+                if isinstance(tasks, list) and len(tasks) == 1 and isinstance(tasks[0], dict) and tasks[0].get("id"):
+                    self.journal.record_receipt(*key, task_id=tasks[0]["id"])
+                elif (data.get("message") == "Copy operations completed immediately"
+                      or (set(data) == {"tasks"} and tasks in (None, []))):
+                    # OpenList v4 明确报告同步完成；AList v3 的同存储直拷返回空 tasks。
+                    self.journal.record_receipt(*key, immediate=True)
+            logger.info("复制请求已接受，等待核实：%s -> %s", *key)
+            return SyncResult.PENDING
+        if existing["size"] != item["size"]:
+            logger.error("大小冲突，保留两端：%s（源 %d，目标 %d）", source, item["size"], existing["size"])
+            return SyncResult.FAILED
+        if not self.move_file_action:
+            self.journal.forget(*key)
+            return SyncResult.COMPLETE
+        immediate = (claim and claim["immediate"] and claim["size"] == item["size"] and time_key(item.get("modified"))
+                     and time_key(claim["modified"]) == time_key(item["modified"]))
+        if not immediate and not self._completed(matching, item["size"]):
+            logger.error("无对应的成功复制记录，保留同名源文件：%s", source)
+            return SyncResult.FAILED
+        return SyncResult.COMPLETE
+
+    def _remove_verified_files(self, src, dst, candidates):
+        # 每个目录只复核一轮；归档阶段须保证送入这个目录的文件已经关闭且不再改写。
+        destination = self._listing(dst)
+        source = self._listing(src)
+        names = []
+        result = SyncResult.COMPLETE
+        for original in candidates:
+            name = original["name"]
+            local, remote = source.get(name), destination.get(name)
+            if (not local or not remote or local["is_dir"] or remote["is_dir"]
+                    or local["size"] != original["size"] or remote["size"] != original["size"]
+                    or local.get("modified") != original.get("modified")):
+                logger.error("删源前复核发现文件变化，保留源文件：%s/%s", src, name)
+                result = SyncResult.FAILED
+            else:
+                names.append(name)
+        if names:
+            try:
+                self._directory_operation("remove", dir=src, names=names)
+            except SyncError:
+                # 接口可能删完前几项才失败。只释放已确认不在源目录的记录，整轮仍报失败。
+                remaining = self._listing(src)
+                for name in names:
+                    if name not in remaining:
+                        self.journal.forget(posixpath.join(src, name), dst)
+                raise
+            for name in names:
+                self.journal.forget(posixpath.join(src, name), dst)
+                logger.info("目标文件与完成记录已核实，已删源：%s/%s", src, name)
+        return result
+
+
+def get_dir_pairs_from_env(environ=None):
+    env = os.environ if environ is None else environ
+    pairs = []
+    for key in ["DIR_PAIRS"] + [f"DIR_PAIRS{i}" for i in range(1, 51)]:
+        pairs.extend(p.strip() for p in env.get(key, "").split(";") if p.strip())
+    return pairs
+
+
+def run_sync(dir_pairs=None, sync_del_action=None, exclude_dirs=None, move_file=False, regex_patterns=None, environ=None):
+    env = os.environ if environ is None else environ
+    setup_logger()
+    client = None
     try:
-        # 获取同步目录对
-        dir_pairs_list = []
-        if dir_pairs:
-            dir_pairs_list.extend(dir_pairs.split(";"))
-        else:
-            dir_pairs_list = get_dir_pairs_from_env()
-
-        logger.info(f"")
-        logger.info(f"")
-        num = 1
-        for pair in dir_pairs_list:
-            logger.info(f"No.{num:02d}【{pair}】")
-            num += 1
-
-        # 执行同步
-        i = 1
-        for pair in dir_pairs_list:
-            src_dir, dst_dir = pair.split(":")
-            logger.info(f"")
-            logger.info(f"")
-            logger.info(f"")
-            logger.info(f"")
-            logger.info(f"")
-            logger.info(f"第 [{i:02d}] 个 同步目录【{src_dir.strip()}】---->【 {dst_dir.strip()}】")
-            logger.info(f"")
-            logger.info(f"")
-            i += 1
-            alist_sync.sync_directories(src_dir.strip(), dst_dir.strip())
-
-        logger.info("所有同步任务执行完成")
-    except Exception as e:
-        logger.error(f"执行同步任务时发生错误: {str(e)}")
+        pairs = get_dir_pairs_from_env(env) if dir_pairs is None else [p.strip() for p in dir_pairs.split(";") if p.strip()]
+        if not env.get("BASE_URL") or not pairs:
+            raise SyncError("请配置 BASE_URL 和同步目录对")
+        exclude = env.get("EXCLUDE_DIRS", "") if exclude_dirs is None else exclude_dirs
+        regex = env.get("REGEX_PATTERNS") if regex_patterns is None else regex_patterns
+        client = AlistSync(env["BASE_URL"], env.get("USERNAME"), env.get("PASSWORD"), env.get("TOKEN"),
+                           sync_del_action or env.get("SYNC_DELETE_ACTION", "none"), exclude.split(","),
+                           move_file or env.get("MOVE_FILE", "").lower() == "true",
+                           regex_pattern=re.compile(regex) if regex else None, state_db=env.get("SYNC_STATE_DB"))
+        if not client.login():
+            raise SyncError("OpenList 身份验证失败")
+        outcome = SyncResult.COMPLETE
+        for pair in pairs:
+            if ":" not in pair:
+                raise SyncError("目录对缺少分隔符")
+            src, dst = pair.split(":", 1)
+            client.sync_directories(src.strip(), dst.strip())
+            outcome = combined(outcome, client.result)
+        logger.info("本轮同步结果：%s", outcome.value)
+        return outcome
+    except (SyncError, sqlite3.Error, OSError, ValueError, re.error) as exc:
+        logger.error("同步失败：%s", exc)
+        return SyncResult.FAILED
     finally:
-        alist_sync.close()
-        logger.info("关闭连接，任务结束")
+        if client:
+            client.close()
 
 
-def code_souce():
-    logger.info("如果好用，请Star！非常感谢！ https://gitee.com/xjxjin/alist-sync")
-    logger.info("如果好用，请Star！非常感谢！ https://github.com/xjxjin/alist-sync")
-    logger.info("如果好用，请Star！非常感谢！ https://hub.docker.com/r/xjxjin/alist-sync")
+def main(dir_pairs=None, sync_del_action=None, exclude_dirs=None, move_file=False, regex_patterns=None, environ=None):
+    return run_sync(dir_pairs, sync_del_action, exclude_dirs, move_file, regex_patterns, environ) != SyncResult.FAILED
 
 
-def xiaojin():
-    pt = """
-
-                                   ..
-                                  ....                       
-                               .:----=:                      
-                      ...:::---==-:::-+.                     
-                  ..:=====-=+=-::::::==               .:-.   
-              .-==*=-:::::::::::::::=*-:           .:-=++.   
-           .-==++++-::::::::::::::-++:-==:.       .=-=::=-.  
-   ....:::-=-::-++-:::::::::::::::--:::::==:      -:.:=..+:  
-  ==-------::::-==-:::::::::::::::::::::::-+-.  .=:   .:=-.. 
-  ==-::::+-:::::==-:::::::::::::::::::::::::=+.:+-    :-:    
-   :--==+*::::::-=-::::::::::::::::::::::::::-*+:    .+.     
-      ..-*:::::::==::::::::::::::::::::::::::-+.     -+.     
-        -*:::::::-=-:::::::--:::::::::::::::=-.      +-      
-        :*::::::::-=::::::-=:::::=:::::::::-:       .*.      
-        .+=:::::::::::::::-::::-*-::......::        --       
-         :+::-:::::::::::::::::*=:-::......         -.       
-          :-:-===-:::::::::::.:+==--:......        .+.       
-        .==:...-+#+::.......   .   .......         .=-       
-        -*.....::............::-.                 ...=-      
-        .==-:..       :=-::::::=.                  ..:+-     
-          .:--===---=-:::-:::--:.                   ..:+:    
-             =--+=:+*+:. ......                      ..-+.   
-            .#. .+#- .:.                             .::=:   
-             -=:.-:                                  ..::-.  
-              .-=.               xjxjin              ...:-:  
-               ...                                    ...:-  
+def cli():
+    parser = argparse.ArgumentParser(description="OpenList 目录同步")
+    parser.add_argument("--forget-copy", nargs=2, metavar=("SOURCE_FILE", "DESTINATION_DIR"),
+                        help="人工核实后释放一条本地复制意图，允许下轮重新提交")
+    args = parser.parse_args()
+    if not args.forget_copy:
+        return 0 if main() else 1
+    try:
+        source, destination = (absolute_path(p) for p in args.forget_copy)
+        client = AlistSync(os.environ["BASE_URL"])
+        journal = CopyJournal(os.environ.get("SYNC_STATE_DB") or DATA_DIR / "copy-state.sqlite3", client.base_url)
+        try:
+            print("已释放记录" if journal.forget(source, destination) else "没有匹配记录")
+        finally:
+            journal.db.close()
+    except (KeyError, SyncError, OSError, sqlite3.Error, ValueError) as exc:
+        print(f"释放记录失败：{exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
-
-    """
-    logger.info(pt)
-
-
-if __name__ == '__main__':
-    main()
+if __name__ == "__main__":
+    sys.exit(cli())

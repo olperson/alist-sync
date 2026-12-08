@@ -3,6 +3,10 @@ import logging
 import os
 import json
 import hashlib
+import hmac
+import tempfile
+from threading import Lock
+from werkzeug.security import generate_password_hash, check_password_hash
 import croniter
 import datetime
 import time
@@ -15,25 +19,29 @@ from apscheduler.triggers.cron import CronTrigger
 from logging.handlers import TimedRotatingFileHandler
 import shutil
 import http.client
-import urllib.parse
 import re
-import socket
 
 
-# 替换 passlib 的密码哈希功能
-def hash_password(password: str) -> str:
-    """使用 SHA-256 哈希密码"""
-    return hashlib.sha256(password.encode()).hexdigest()
+def verify_password(password: str, stored_hash: str) -> bool:
+    # 兼容已有的 SHA-256 用户配置，创建或修改密码时均使用带盐哈希。
+    if re.fullmatch(r"[a-f0-9]{64}", stored_hash):
+        return hmac.compare_digest(hashlib.sha256(password.encode()).hexdigest(), stored_hash)
+    return check_password_hash(stored_hash, password)
 
 
-def verify_password(password: str, hash: str) -> bool:
-    """验证密码哈希"""
-    return hash_password(password) == hash
-
-
-# 创建一个全局的调度器
-scheduler = BackgroundScheduler()
-scheduler.start()
+def write_json(path, data, *, create_only=False):
+    """写完再替换文件，读取中的任务始终看到完整配置。"""
+    fd, temporary = tempfile.mkstemp(dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, mode='w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        if create_only:
+            os.link(temporary, path)
+        else:
+            os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def import_from_file(module_name: str, file_path: str) -> Any:
@@ -63,66 +71,11 @@ app.secret_key = os.urandom(24)  # 用于session加密
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-# 假设配置数据存储在当前目录下的config_data目录中，你可以根据实际需求修改
 STORAGE_DIR = os.path.join(app.root_path, 'data/config')
-if not os.path.exists(STORAGE_DIR):
-    os.makedirs(STORAGE_DIR)
-
-# 用户配置文件路径
-USER_CONFIG_FILE = os.path.join(os.path.dirname(__file__), STORAGE_DIR, 'alist_sync_users_config.json')
-
-# 确保配置目录存在
-os.makedirs(os.path.dirname(USER_CONFIG_FILE), exist_ok=True)
-
-# 如果用户配置文件不存在,创建默认配置
-if not os.path.exists(USER_CONFIG_FILE):
-    default_config = {
-        "users": [
-            {
-                "username": "admin",
-                "password": hash_password("admin")  # 使用新的哈希函数
-            }
-        ]
-    }
-    with open(USER_CONFIG_FILE, 'w', encoding='utf-8') as f:
-        json.dump(default_config, f, indent=2, ensure_ascii=False)
-
-# 添加版本配置文件路径常量
-VERSION_CONFIG_FILE = os.path.join(os.path.dirname(__file__), STORAGE_DIR, 'alist_sync_version.json')
-
-# 确保配置目录存在
-os.makedirs(os.path.dirname(VERSION_CONFIG_FILE), exist_ok=True)
-
-# 如果版本配置文件不存在，创建默认配置
-if not os.path.exists(VERSION_CONFIG_FILE):
-    default_version_config = {
-        "latest_version": "",
-        "update_time": "",
-        "source": "github"
-    }
-    with open(VERSION_CONFIG_FILE, 'w', encoding='utf-8') as f:
-        json.dump(default_version_config, f, indent=2, ensure_ascii=False)
-
-
-def load_users():
-    """加载用户配置"""
-    try:
-        with open(USER_CONFIG_FILE, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    except Exception as e:
-        print(f"加载用户配置失败: {e}")
-        return {"users": []}
-
-
-def save_users(config):
-    """保存用户配置"""
-    try:
-        with open(USER_CONFIG_FILE, 'w', encoding='utf-8') as f:
-            json.dump(config, f, indent=2, ensure_ascii=False)
-        return True
-    except Exception as e:
-        print(f"保存用户配置失败: {e}")
-        return False
+os.makedirs(STORAGE_DIR, exist_ok=True)
+USER_CONFIG_FILE = os.path.join(STORAGE_DIR, 'alist_sync_users_config.json')
+VERSION_CONFIG_FILE = os.path.join(STORAGE_DIR, 'alist_sync_version.json')
+DOCKER_REPOSITORY = 'clearlove13z/alist-sync'
 
 
 # 登录验证装饰器
@@ -169,55 +122,39 @@ def setup_logger():
     )
     file_handler.setFormatter(formatter)
 
-    # 控制台处理器
-    console_handler = logging.StreamHandler()
-    console_handler.setFormatter(formatter)
+    logging.getLogger().setLevel(logging.INFO)
+    logging.getLogger().addHandler(file_handler)
+    return file_handler
 
-    # 配置根日志记录器
-    logger = logging.getLogger()
-    logger.setLevel(logging.INFO)
-    logger.handlers.clear()
-    logger.addHandler(file_handler)
-    logger.addHandler(console_handler)
 
-    return logger
+web_log_handler = setup_logger()
 
 
 # 优化用户认证相关代码
 class UserManager:
     def __init__(self, config_file: str):
         self.config_file = config_file
-        self._ensure_config_exists()
-
-    def _ensure_config_exists(self):
-        """确保用户配置文件存在"""
-        if not os.path.exists(self.config_file):
-            default_config = {
-                "users": [{
-                    "username": "admin",
-                    "password": hash_password("admin")
-                }]
-            }
-            self.save_config(default_config)
+        self.lock = Lock()
+        if os.path.exists(config_file):
+            users = self.load_config()['users']
+            if not users:
+                raise ValueError('用户配置中没有账号，请恢复有效的用户配置')
+            if any(user['username'] == 'admin' and
+                   user['password'] == hashlib.sha256(b'admin').hexdigest() for user in users):
+                logger.warning('管理员仍在使用旧版默认密码，请登录后立即更改')
+            return
+        password = os.environ.get('ALIST_SYNC_ADMIN_PASSWORD', '')
+        if not password.strip() or password == 'admin':
+            raise ValueError('首次启动请设置 ALIST_SYNC_ADMIN_PASSWORD，密码不能是 admin')
+        config = {'users': [{'username': 'admin', 'password': generate_password_hash(password)}]}
+        try:
+            write_json(config_file, config, create_only=True)
+        except FileExistsError:
+            pass  # 另一进程已初始化同一份用户配置。
 
     def load_config(self) -> Dict:
-        """加载用户配置"""
-        try:
-            with open(self.config_file, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except Exception as e:
-            logger.error(f"加载用户配置失败: {e}")
-            return {"users": []}
-
-    def save_config(self, config: Dict) -> bool:
-        """保存用户配置"""
-        try:
-            with open(self.config_file, 'w', encoding='utf-8') as f:
-                json.dump(config, f, indent=2, ensure_ascii=False)
-            return True
-        except Exception as e:
-            logger.error(f"保存用户配置失败: {e}")
-            return False
+        with open(self.config_file, encoding='utf-8') as f:
+            return json.load(f)
 
     def verify_user(self, username: str, password: str) -> bool:
         """验证用户凭据"""
@@ -228,27 +165,27 @@ class UserManager:
     def change_user_password(self, username: str, new_username: str,
                              old_password: str, new_password: str) -> tuple[bool, str]:
         """修改用户密码"""
-        config = self.load_config()
-        user = next((u for u in config['users'] if u['username'] == username), None)
+        with self.lock:
+            config = self.load_config()
+            user = next((u for u in config['users'] if u['username'] == username), None)
 
-        if not user:
-            return False, "用户不存在"
+            if not user:
+                return False, "用户不存在"
 
-        if not verify_password(old_password, user['password']):
-            return False, "原密码错误"
+            if not verify_password(old_password, user['password']):
+                return False, "原密码错误"
 
-        if username != new_username:
-            exists_user = next((u for u in config['users']
-                                if u['username'] == new_username and u != user), None)
-            if exists_user:
-                return False, "新用户名已存在"
+            if username != new_username:
+                exists_user = next((u for u in config['users']
+                                    if u['username'] == new_username and u != user), None)
+                if exists_user:
+                    return False, "新用户名已存在"
 
-        user['username'] = new_username
-        user['password'] = hash_password(new_password)
+            user['username'] = new_username
+            user['password'] = generate_password_hash(new_password)
 
-        if self.save_config(config):
+            write_json(self.config_file, config)
             return True, "修改成功"
-        return False, "保存配置失败"
 
 
 # 创建用户管理器实例
@@ -383,9 +320,10 @@ def test_connection():
             data.get('token')
         )
 
+        connected = alist.login()
         return jsonify({
-            "code": 200 if alist.login() else 500,
-            "message": "连接测试成功" if alist.login() else "地址或用户名或密码或令牌错误"
+            "code": 200 if connected else 500,
+            "message": "连接测试成功" if connected else "地址或用户名或密码或令牌错误"
         })
     except Exception as e:
         logger.error(f"连接测试失败: {str(e)}")
@@ -429,122 +367,82 @@ class ConfigManager:
 
         config_file = os.path.join(self.storage_dir, f'{config_name}.json')
         try:
-            with open(config_file, 'w', encoding='utf-8') as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
+            write_json(config_file, data)
             return True
         except Exception as e:
             logger.error(f"保存配置失败: {str(e)}")
             return False
 
 
-# 优化任务执行管理
+class TaskBusy(Exception):
+    pass
+
+
 class TaskManager:
     def __init__(self, config_manager: ConfigManager):
         self.config_manager = config_manager
+        self.running_ids = set()
+        self.lock = Lock()
 
-    def execute_task(self, task_id: Optional[int] = None) -> bool:
-        """执行同步任务"""
+    def execute_task(self, task_id: Optional[int] = None):
+        sync_config = self.config_manager.load('alist_sync_sync_config')
+        base_config = self.config_manager.load('alist_sync_base_config')
+        if not sync_config or not base_config:
+            raise ValueError('缺少同步配置或基础连接配置')
+        tasks = [task for task in sync_config['tasks'] if task_id is None or task['id'] == task_id]
+        if not tasks:
+            raise ValueError('找不到要执行的任务')
+
+        ids = {task['id'] for task in tasks}
+        with self.lock:
+            if self.running_ids & ids:
+                raise TaskBusy('任务正在执行，请稍后查看日志')
+            self.running_ids.update(ids)
         try:
-            logger.info("开始执行同步任务")
+            results = [self._execute_single_task(task, base_config) for task in tasks]
+        finally:
+            with self.lock:
+                self.running_ids.difference_update(ids)
 
-            # 加载配置
-            sync_config = self.config_manager.load('alist_sync_sync_config')
-            base_config = self.config_manager.load('alist_sync_base_config')
+        if alist_sync.SyncResult.FAILED in results:
+            return alist_sync.SyncResult.FAILED
+        if alist_sync.SyncResult.PENDING in results:
+            return alist_sync.SyncResult.PENDING
+        return alist_sync.SyncResult.COMPLETE
 
-            if not sync_config or not base_config:
-                logger.error("配置为空，无法执行同步任务")
-                return False
+    def _execute_single_task(self, task: Dict, base_config: Dict):
+        mode = task['syncMode']
+        excluded = task.get('excludeDirs', '')
+        if mode == 'data':
+            source = task['sourceStorage'].rstrip('/')
+            directories = [part.strip().strip('/') for part in task['syncDirs'].split(',') if part.strip()]
+            targets = [target.rstrip('/') for target in task['targetStorages'] if target.rstrip('/') != source]
+            pairs = [f"{source}/{directory}:{target}/{directory}" for target in targets for directory in directories]
+            paths = [part.strip() for part in excluded.split(',') if part.strip()]
+            excluded = ','.join(path if path == source or path.startswith(source + '/')
+                                else f"{source}/{path.lstrip('/')}" for path in paths)
+        elif mode == 'file':
+            pairs = [f"{path['srcPath']}:{path['dstPath']}" for path in task['paths']]
+        elif mode == 'file_move':
+            pairs = [f"{path['srcPathMove']}:{path['dstPathMove']}" for path in task['paths']]
+        else:
+            raise ValueError(f'不支持的同步模式 {mode}')
+        if not pairs:
+            raise ValueError('没有可同步的目录对')
 
-            # 设置基础环境变量
-            self._setup_env_vars(base_config)
-
-            # 处理任务
-            tasks = sync_config.get('tasks', [])
-            if not tasks:
-                logger.error("没有配置同步任务")
-                return False
-
-            for task in tasks:
-                if task_id is not None and task_id != task['id']:
-                    continue
-
-                self._execute_single_task(task)
-
-            return True
-
-        except Exception as e:
-            logger.error(f"执行同步任务失败: {str(e)}")
-            return False
-
-    def _setup_env_vars(self, base_config: Dict):
-        """设置环境变量"""
-        # 清除旧的环境变量
-        for key in list(os.environ.keys()):
-            if key.startswith('DIR_PAIRS'):
-                del os.environ[key]
-
-        # 设置新的环境变量
-        os.environ.update({
+        task_env = {
             'BASE_URL': base_config.get('baseUrl', ''),
             'USERNAME': base_config.get('username', ''),
             'PASSWORD': base_config.get('password', ''),
-            'TOKEN': base_config.get('token', '')
-        })
-
-    def _execute_single_task(self, task: Dict):
-        """执行单个任务"""
-        task_name = task.get('taskName', '未知任务')
-        sync_del_action = task.get('syncDelAction', 'none')
-        logger.info(f"[{task_name}] 开始处理任务，差异处置策略: {sync_del_action}")
-
-        os.environ['SYNC_DELETE_ACTION'] = sync_del_action
-        os.environ['EXCLUDE_DIRS'] = task.get('excludeDirs', '')
-
-        # 添加正则表达式环境变量
-        if task.get('regexPatterns'):
-            os.environ['REGEX_PATTERNS'] = task.get('regexPatterns')
-
-        if task['syncMode'] == 'data':
-            self._handle_data_sync(task)
-        elif task['syncMode'] == 'file':
-            self._handle_file_sync(task)
-        elif task['syncMode'] == 'file_move':
-            self._handle_file_move(task)
-
-    def _handle_data_sync(self, task: Dict):
-        """处理数据同步模式"""
-        source = task['sourceStorage']
-        sync_dirs = task['syncDirs']
-        exclude_dirs = task['excludeDirs']
-
-        if source not in exclude_dirs:
-            exclude_dirs = f'{source}/{exclude_dirs}'
-        exclude_dirs = exclude_dirs.replace('//', '/')
-
-        dir_pairs = []
-        for target in task['targetStorages']:
-            if source != target:
-                dir_pair = f"{source}/{sync_dirs}:{target}/{sync_dirs}".replace('//', '/')
-                dir_pairs.append(dir_pair)
-
-        if dir_pairs:
-            os.environ['DIR_PAIRS'] = ';'.join(dir_pairs)
-            alist_sync.main()
-
-    def _handle_file_sync(self, task: Dict):
-        """处理文件同步模式"""
-        dir_pairs = [f"{path['srcPath']}:{path['dstPath']}" for path in task['paths']]
-        if dir_pairs:
-            os.environ['DIR_PAIRS'] = ';'.join(dir_pairs)
-            alist_sync.main()
-
-    def _handle_file_move(self, task: Dict):
-        """处理文件移动模式"""
-        dir_pairs = [f"{path['srcPathMove']}:{path['dstPathMove']}" for path in task['paths']]
-        if dir_pairs:
-            os.environ['MOVE_FILE'] = 'true'
-            os.environ['DIR_PAIRS'] = ';'.join(dir_pairs)
-            alist_sync.main()
+            'TOKEN': base_config.get('token', ''),
+            'DIR_PAIRS': ';'.join(pairs),
+            'MOVE_FILE': 'true' if mode == 'file_move' else 'false',
+            'SYNC_DELETE_ACTION': task.get('syncDelAction', 'none'),
+            'EXCLUDE_DIRS': excluded,
+            'REGEX_PATTERNS': task.get('regexPatterns', ''),
+        }
+        logger.info('执行同步任务 %s', task.get('taskName', task['id']))
+        return alist_sync.run_sync(environ=task_env)
 
 
 # 创建管理器实例
@@ -568,12 +466,19 @@ def save_sync_config():
 def run_task():
     try:
         task_id = request.get_json().get('id')
-        if task_manager.execute_task(task_id):
-            return jsonify({"code": 200, "message": "同步任务执行成功"})
-        return jsonify({"code": 500, "message": "同步任务执行失败"})
-    except Exception as e:
-        logger.error(f"执行任务失败: {str(e)}")
-        return jsonify({"code": 500, "message": f"执行任务时发生错误: {str(e)}"})
+        result = task_manager.execute_task(task_id)
+        if result == alist_sync.SyncResult.FAILED:
+            return jsonify({"code": 500, "message": "同步任务执行失败，请查看日志"}), 500
+        if result == alist_sync.SyncResult.PENDING:
+            return jsonify({"code": 202, "message": "OpenList 正在处理文件，请稍后核对结果"}), 202
+        return jsonify({"code": 200, "message": "同步任务已完成"})
+    except TaskBusy as e:
+        return jsonify({"code": 409, "message": str(e)}), 409
+    except ValueError as e:
+        return jsonify({"code": 400, "message": str(e)}), 400
+    except Exception:
+        logger.exception("执行同步任务失败")
+        return jsonify({"code": 500, "message": "同步任务执行失败，请查看日志"}), 500
 
 
 # 修改存储列表获取接口
@@ -682,6 +587,19 @@ class SchedulerManager:
         except Exception as e:
             logger.error(f"重新加载任务失败: {e}")
 
+    def _run_scheduled_task(self, task_id):
+        try:
+            result = self.task_manager.execute_task(task_id)
+        except TaskBusy as e:
+            logger.warning('跳过本轮任务 %s：%s', task_id, e)
+            return
+        if result == alist_sync.SyncResult.FAILED:
+            raise RuntimeError(f'定时任务 {task_id} 执行失败，请查看同步日志')
+        if result == alist_sync.SyncResult.PENDING:
+            logger.info('定时任务 %s 已提交，等待 OpenList 处理', task_id)
+        else:
+            logger.info('定时任务 %s 已完成', task_id)
+
     def _add_task(self, task: Dict):
         """添加单个任务"""
         try:
@@ -691,7 +609,7 @@ class SchedulerManager:
 
             job_id = f"sync_task_{task['id']}"
             self.scheduler.add_job(
-                func=self.task_manager.execute_task,
+                func=self._run_scheduled_task,
                 trigger=CronTrigger.from_crontab(task['cron']),
                 id=job_id,
                 replace_existing=True,
@@ -750,8 +668,10 @@ def get_logs():
         if not date_str or date_str == 'current':
             log_file = os.path.join(log_dir, 'alist_sync.log')
             date_str = 'current'
-        else:
+        elif re.fullmatch(r'\d{4}-\d{2}-\d{2}', date_str):
             log_file = os.path.join(log_dir, f'alist_sync.log.{date_str}')
+        else:
+            return jsonify({'code': 400, 'message': '日志日期格式应为 YYYY-MM-DD'}), 400
 
         if os.path.exists(log_file):
             with open(log_file, 'r', encoding='utf-8') as f:
@@ -852,8 +772,7 @@ def import_config():
 
         try:
             # 写入新配置
-            with open(dst_file, 'w', encoding='utf-8') as f:
-                json.dump(config_content, f, indent=2, ensure_ascii=False)
+            write_json(dst_file, config_content)
 
             # 如果是同步配置,需要重新加载调度任务
             if config_type == 'sync':
@@ -923,238 +842,61 @@ def get_current_version():
         return "unknown"
 
 
-def load_version_config():
-    """加载版本配置"""
-    try:
-        with open(VERSION_CONFIG_FILE, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    except Exception as e:
-        logger.error(f"加载版本配置失败: {e}")
-        return {
-            "latest_version": "",
-            "update_time": "",
-            "source": "github"
-        }
-
-
-def save_version_config(config):
-    """保存版本配置"""
-    try:
-        with open(VERSION_CONFIG_FILE, 'w', encoding='utf-8') as f:
-            json.dump(config, f, indent=2, ensure_ascii=False)
-        return True
-    except Exception as e:
-        logger.error(f"保存版本配置失败: {e}")
-        return False
-
-
-def should_update_version(update_time):
-    """检查是否需要更新版本信息"""
-    if not update_time:
-        return True
-    try:
-        last_update = datetime.datetime.fromisoformat(update_time)
-        now = datetime.datetime.now()
-        return (now - last_update).days >= 7
-    except Exception as e:
-        logger.error(f"检查更新时间失败: {e}")
-        return True
-
-
-def get_latest_version_from_github():
-    """从 GitHub 获取最新版本"""
-    # 首先尝试从 GitHub 获取
-    parsed_url = urllib.parse.urlparse("https://api.github.com/repos/xjxjin/alist-sync/tags")
-    logger.info(f"尝试从GitHub获取: {parsed_url.geturl()}")
-    conn = http.client.HTTPSConnection(parsed_url.netloc)
-
-    try:
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (compatible; AlistSync/1.0;)'
-        }
-        conn.request("GET", parsed_url.path, headers=headers)
-        response = conn.getresponse()
-        logger.info(f"GitHub API响应状态码: {response.status}")
-
-        if response.status == 200:
-            data = json.loads(response.read().decode())
-            if data:
-                version_tags = []
-                for tag in data:
-                    tag_name = tag['name'].lstrip('v')
-                    if re.match(r'^\d+\.\d+\.\d+(\.\d+)?$', tag_name):
-                        version_tags.append(tag_name)
-                if version_tags:
-                    version_tags.sort(key=lambda v: [int(x) for x in v.split('.')])
-                    latest = version_tags[-1]
-                    logger.info(f"从GitHub获取到最新版本: {latest}")
-                    return latest
-            logger.warning("GitHub返回数据中没有有效的版本标签")
-
-    except (socket.timeout, TimeoutError) as e:
-        logger.error(f"从GitHub获取版本超时: {e}")
-        return None
-    except Exception as e:
-        logger.error(f"从GitHub获取版本失败: {e}")
-        return None
-    finally:
-        if 'conn' in locals():
-            conn.close()
-
-
-def get_latest_version_from_gitee():
-    """从 Gitee 获取最新版本"""
-    try:
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (compatible; AlistSync/1.0;)'
-        }
-        # 如果从 GitHub 获取失败，尝试从 Gitee 获取
-        logger.info("从GitHub获取失败，尝试从Gitee获取...")
-        parsed_url = urllib.parse.urlparse("https://gitee.com/api/v5/repos/xjxjin/alist-sync/tags")
-        logger.info(f"尝试从Gitee获取: {parsed_url.geturl()}")
-        conn = http.client.HTTPSConnection(parsed_url.netloc)
-        conn.request("GET", parsed_url.path, headers=headers)
-        response = conn.getresponse()
-        logger.info(f"Gitee API响应状态码: {response.status}")
-
-        if response.status == 200:
-            data = json.loads(response.read().decode())
-            if data:
-                version_tags = []
-                for tag in data:
-                    tag_name = tag['name'].lstrip('v')
-                    if re.match(r'^\d+\.\d+\.\d+(\.\d+)?$', tag_name):
-                        version_tags.append(tag_name)
-                if version_tags:
-                    version_tags.sort(key=lambda v: [int(x) for x in v.split('.')])
-                    latest = version_tags[-1]
-                    logger.info(f"从Gitee获取到最新版本: {latest}")
-                    return latest
-            logger.warning("Gitee返回数据中没有有效的版本标签")
-
-        logger.warning("无法从GitHub和Gitee获取最新版本")
-        return "unknown"
-    except (socket.timeout, TimeoutError) as e:
-        logger.error(f"从Gitee获取版本超时: {e}")
-        return None
-    except Exception as e:
-        logger.error(f"从Gitee获取版本失败: {e}")
-        return None
-    finally:
-        if 'conn' in locals():
-            conn.close()
-
-
 def get_latest_version():
-    """获取最新版本号"""
     try:
-        logger.info("开始获取最新版本...")
-        # 首先尝试从 GitHub 获取
-        parsed_url = urllib.parse.urlparse("https://api.github.com/repos/xjxjin/alist-sync/tags")
-        logger.info(f"尝试从GitHub获取: {parsed_url.geturl()}")
-        conn = http.client.HTTPSConnection(parsed_url.netloc)
+        with open(VERSION_CONFIG_FILE, encoding='utf-8') as f:
+            cached = json.load(f)
+        if cached.get('docker_repository') != DOCKER_REPOSITORY:
+            cached = {}
+    except (FileNotFoundError, json.JSONDecodeError):
+        cached = {}
+    now = datetime.datetime.now()
+    if cached.get('update_time') and not should_update_version(cached['update_time'], now):
+        return cached['latest_version']
 
-        try:
-            headers = {
-                'User-Agent': 'Mozilla/5.0 (compatible; AlistSync/1.0;)'
-            }
-            conn.request("GET", parsed_url.path, headers=headers)
+    namespace, repository = DOCKER_REPOSITORY.split('/')
+    tag_path = f'/v2/namespaces/{namespace}/repositories/{repository}/tags'
+    conn = http.client.HTTPSConnection('hub.docker.com', timeout=5)
+    versions = []
+    page = 1
+    try:
+        while True:
+            conn.request('GET', f'{tag_path}?page_size=100&page={page}', headers={'User-Agent': 'alist-sync'})
             response = conn.getresponse()
-            logger.info(f"GitHub API响应状态码: {response.status}")
-
-            if response.status == 200:
-                data = json.loads(response.read().decode())
-                if data:
-                    version_tags = []
-                    for tag in data:
-                        tag_name = tag['name'].lstrip('v')
-                        if re.match(r'^\d+\.\d+\.\d+(\.\d+)?$', tag_name):
-                            version_tags.append(tag_name)
-                    if version_tags:
-                        version_tags.sort(key=lambda v: [int(x) for x in v.split('.')])
-                        latest = version_tags[-1]
-                        logger.info(f"从GitHub获取到最新版本: {latest}")
-                        return latest
-                logger.warning("GitHub返回数据中没有有效的版本标签")
-
-            # 如果从 GitHub 获取失败，尝试从 Gitee 获取
-            logger.info("从GitHub获取失败，尝试从Gitee获取...")
-            parsed_url = urllib.parse.urlparse("https://gitee.com/api/v5/repos/xjxjin/alist-sync/tags")
-            logger.info(f"尝试从Gitee获取: {parsed_url.geturl()}")
-            conn = http.client.HTTPSConnection(parsed_url.netloc)
-            conn.request("GET", parsed_url.path, headers=headers)
-            response = conn.getresponse()
-            logger.info(f"Gitee API响应状态码: {response.status}")
-
-            if response.status == 200:
-                data = json.loads(response.read().decode())
-                if data:
-                    version_tags = []
-                    for tag in data:
-                        tag_name = tag['name'].lstrip('v')
-                        if re.match(r'^\d+\.\d+\.\d+(\.\d+)?$', tag_name):
-                            version_tags.append(tag_name)
-                    if version_tags:
-                        version_tags.sort(key=lambda v: [int(x) for x in v.split('.')])
-                        latest = version_tags[-1]
-                        logger.info(f"从Gitee获取到最新版本: {latest}")
-                        return latest
-                logger.warning("Gitee返回数据中没有有效的版本标签")
-
-            logger.warning("无法从GitHub和Gitee获取最新版本")
-            return "unknown"
-
-        finally:
-            conn.close()
-
-    except Exception as e:
-        logger.error(f"获取最新版本失败: {e}")
-        return "unknown"
+            if response.status != 200:
+                logger.warning('版本查询失败，Docker Hub 返回 HTTP %s', response.status)
+                return cached.get('latest_version', 'unknown')
+            data = json.load(response)
+            for tag in data['results']:
+                if re.fullmatch(r'v?\d+\.\d+\.\d+(?:\.\d+)?', tag['name']):
+                    versions.append(tag['name'].removeprefix('v'))
+            if not data['next']:
+                break
+            page += 1
+        if not versions:
+            return 'unknown'
+        latest = max(versions, key=lambda version: tuple(map(int, version.split('.'))))
+        write_json(VERSION_CONFIG_FILE, {'docker_repository': DOCKER_REPOSITORY, 'latest_version': latest,
+                                         'update_time': now.isoformat()})
+        return latest
+    except (OSError, http.client.HTTPException, KeyError, TypeError, ValueError) as e:
+        logger.warning('版本查询失败：%s', e)
+        return cached.get('latest_version', 'unknown')
+    finally:
+        conn.close()
 
 
-# 添加新的API路由
+def should_update_version(update_time, now):
+    try:
+        return (now - datetime.datetime.fromisoformat(update_time)).days >= 7
+    except ValueError:
+        return True
+
+
 @app.route('/api/version', methods=['GET'])
 def get_version():
-    try:
-        current_version = get_current_version()
-        # latest_version = get_latest_version()
-        source = "github"
-        # 检查是否需要更新版本信息
-
-        version_config = load_version_config()
-        if should_update_version(version_config.get('update_time')):
-            latest_version = get_latest_version_from_github()
-            if not latest_version:
-                latest_version = get_latest_version_from_gitee()
-                source = "gitee"
-            if latest_version:
-                version_config.update({
-                    'latest_version': latest_version,
-                    'update_time': datetime.datetime.now().isoformat(),
-                    'source': source
-                })
-
-            else:
-                # 如果获取失败，使用缓存的版本
-                latest_version = version_config.get('latest_version', 'unknown')
-            save_version_config(version_config)
-        else:
-            # 使用缓存的版本
-            latest_version = version_config.get('latest_version', 'unknown')
-
-        return jsonify({
-            'code': 200,
-            'data': {
-                'current_version': current_version,
-                'latest_version': latest_version
-            }
-        })
-    except Exception as e:
-        logger.error(f"获取版本信息失败: {e}")
-        return jsonify({
-            'code': 500,
-            'message': f"获取版本信息失败: {str(e)}"
-        })
+    return jsonify({'code': 200, 'data': {'current_version': get_current_version(),
+                                           'latest_version': get_latest_version()}})
 
 
 # 主函数

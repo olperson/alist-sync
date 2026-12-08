@@ -1,0 +1,11 @@
+data
+__pycache__
+.vscode
+.venv/
+.env
+.env.*
+!.env.example
+*.log
+*.flv
+*.pem
+*.key

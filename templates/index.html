@@ -83,10 +83,6 @@
 		  color: #24292e;
 		  border-color: #24292e;
 		}
-		.link-group .gitee:hover {
-		  color: #c71d23;
-		  border-color: #c71d23;
-		}
 		.link-group .dockerhub:hover {
 		  color: #099cec;
 		  border-color: #099cec;
@@ -253,11 +249,9 @@
 			<h1>Alist-Sync 配置中心</h1>
 			<!-- 添加 Star 提示 -->
 			<div class="star-tips" style="margin: 15px 0; color: #666;"> 如果好用，请Star！非常感谢！ <div class="link-group" style="margin-top: 10px;">
-					<a href="https://github.com/xjxjin/alist-sync" target="_blank" class="layui-btn layui-btn-primary github">
+					<a href="https://github.com/olperson/alist-sync" target="_blank" class="layui-btn layui-btn-primary github">
 						<i class="fab fa-github"></i> GitHub </a>
-					<a href="https://gitee.com/xjxjin/alist-sync" target="_blank" class="layui-btn layui-btn-primary gitee">
-						<i class="fab fa-git-alt"></i> Gitee </a>
-					<a href="https://hub.docker.com/r/xjxjin/alist-sync" target="_blank" class="layui-btn layui-btn-primary dockerhub">
+					<a href="https://hub.docker.com/r/clearlove13z/alist-sync" target="_blank" class="layui-btn layui-btn-primary dockerhub">
 						<i class="fab fa-docker"></i> DockerHub </a>
 				</div>
 			</div>
@@ -1252,18 +1246,21 @@
 		        data: JSON.stringify({ tasks: tasks }),
 		        success: function(res){
 		          if(res.code === 200) {
-		            // 配置保存成功后，发送执行请求并立即显示提示
+		            const button = $('#runTask').prop('disabled', true);
 		            $.ajax({
 		              url: '/api/run-task',
 		              method: 'POST',
 		              contentType: 'application/json',
-		              data: JSON.stringify({ tasks: tasks })
-		            });
-
-		            // 立即显示提示信息
-		            layer.msg('任务提交成功，请查看日志', {
-		              icon: 1,
-		              time: 2000
+		              data: JSON.stringify({}),
+		              success: function(result){
+		                layer.msg(result.message, {icon: result.code === 200 ? 1 : 0});
+		              },
+		              error: function(xhr){
+		                layer.msg(xhr.responseJSON?.message || '未收到执行结果，请查看日志');
+		              },
+		              complete: function(){
+		                button.prop('disabled', false);
+		              }
 		            });
 		          } else {
 		            layer.msg('配置保存失败: ' + (res.message || '未知错误'));
@@ -1299,7 +1296,6 @@
 		          method: 'GET'
 		        });
 
-		        console.log('基础连接参数加载结果:', baseConfigRes);
 		        if(baseConfigRes.code === 200) {
 		          // 填充基础连接参数
 		          $('input[name="baseUrl"]').val(baseConfigRes.data.baseUrl);
@@ -1746,18 +1742,14 @@
 		          success: function(res){
 		              layer.closeAll('loading');
 		              if(res.code === 200){
-		                  var html = '';
+		                  const container = $('.logs-content').empty();
 		                  res.data.forEach(function(log){
-		                      html += '<div class="layui-card">';
-		                      html += '<div class="layui-card-header">' +
-		                             (log.date === 'current' ? '当前日志' : log.date) +
-		                             '</div>';
-		                      html += '<div class="layui-card-body">';
-		                      html += '<pre style="white-space: pre-wrap; word-wrap: break-word;">' +
-		                             log.content + '</pre>';
-		                      html += '</div></div>';
+		                      const card = $('<div class="layui-card">').appendTo(container);
+		                      $('<div class="layui-card-header">').text(log.date === 'current' ? '当前日志' : log.date).appendTo(card);
+		                      const body = $('<div class="layui-card-body">').appendTo(card);
+		                      $('<pre>').css({'white-space': 'pre-wrap', 'word-wrap': 'break-word'}).text(log.content).appendTo(body);
 		                  });
-		                  $('.logs-content').html(html || '暂无日志');
+		                  if (!res.data.length) container.text('暂无日志');
 		              } else {
 		                  layer.msg('获取日志失败: ' + res.message);
 		              }
@@ -2003,12 +1995,12 @@
 		          success: function(res) {
 		              if(res.code === 200) {
 		                  $('#currentVersion').text(res.data.current_version);
-		                  $('#latestVersion').text(res.data.latest_version);
+		                  $('#latestVersion').text(res.data.latest_version === 'unknown' ? '暂无版本信息' : res.data.latest_version);
 
 		                  // 检查是否有新版本
 		                  if(res.data.current_version !== 'unknown' &&
 		                     res.data.latest_version !== 'unknown' &&
-		                     res.data.current_version !== res.data.latest_version) {
+		                     res.data.current_version.localeCompare(res.data.latest_version, 'en', {numeric: true}) < 0) {
 		                      $('#latestVersion').css('color', '#ff5722')
 		                          .attr('title', '发现新版本');
 		                  }
